@@ -525,7 +525,7 @@
             <span>Please fill in all required fields.</span>
         </div>
 
-        <form id="contactForm" action="#" method="POST">
+        <form id="contactForm" action="{{ url_for('contact') }}" method="POST">
             <div class="form-group">
                 <label for="name">Your Name *</label>
                 <input type="text" id="name" name="name" required placeholder="Enter your full name">
@@ -608,41 +608,18 @@
 
     <script>
         document.getElementById('contactForm').addEventListener('submit', function(e) {
-            e.preventDefault();
-            
-            // Hide any previous messages
             document.getElementById('successMessage').style.display = 'none';
             document.getElementById('errorMessage').style.display = 'none';
-            
-            // Validate form
+
             const name = document.getElementById('name').value.trim();
             const email = document.getElementById('email').value.trim();
             const subject = document.getElementById('subject').value;
             const message = document.getElementById('message').value.trim();
-            
+
             if (!name || !email || !subject || !message) {
-                // Show error message below the textarea
+                e.preventDefault();
                 document.getElementById('errorMessage').style.display = 'block';
-                // Insert after the message textarea
-                document.querySelector('.form-group textarea').insertAdjacentElement('afterend', document.getElementById('errorMessage'));
-                return;
             }
-            
-            // Simulate form submission
-            setTimeout(() => {
-                // Show success message below the textarea
-                document.getElementById('successMessage').style.display = 'block';
-                // Insert after the message textarea
-                document.querySelector('.form-group textarea').insertAdjacentElement('afterend', document.getElementById('successMessage'));
-                
-                // Reset form
-                this.reset();
-                
-                // Hide success message after 10 seconds
-                setTimeout(() => {
-                    document.getElementById('successMessage').style.display = 'none';
-                }, 10000);
-            }, 1000);
         });
     </script>
     

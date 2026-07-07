@@ -1,404 +1,308 @@
-from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_from_directory
+from flask import Flask, render_template, request, redirect, url_for, session, flash, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, current_user, login_user, logout_user, login_required
 import os
+import uuid
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
-import firebase_admin
-from firebase_admin import credentials, auth, storage
-import pyrebase
 from dotenv import load_dotenv
-from functools import wraps
 from datetime import datetime
 
-# Load environment variables
+from plant_service import identify_plant, get_plant_choices
+
 load_dotenv()
 
-# Initialize Flask app
 app = Flask(__name__)
-app.secret_key = os.getenv('FLASK_SECRET_KEY', 'dev-secret-key')  # Added default for development
+app.secret_key = os.getenv('FLASK_SECRET_KEY', 'dev-secret-key-change-in-production')
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///greenhouse.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = os.path.join(os.path.dirname(__file__), 'local_uploads')
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB
 
-# Initialize Flask-Login
+db = SQLAlchemy(app)
+
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
+login_manager.login_message = 'Please log in to access this page.'
+login_manager.login_message_category = 'error'
 
-# Pyrebase configuration
-firebase_config = {
-    "apiKey": os.getenv('FIREBASE_API_KEY'),
-    "authDomain": os.getenv('FIREBASE_AUTH_DOMAIN'),
-    "databaseURL": os.getenv('FIREBASE_DATABASE_URL'),
-    "projectId": os.getenv('FIREBASE_PROJECT_ID'),
-    "storageBucket": os.getenv('FIREBASE_STORAGE_BUCKET'),
-    "messagingSenderId": os.getenv('FIREBASE_MESSAGING_SENDER_ID'),
-    "appId": os.getenv('FIREBASE_APP_ID')
-}
 
-# Initialize Pyrebase
-try:
-    pb = pyrebase.initialize_app(firebase_config)
-    auth_fb = pb.auth()
-except Exception as e:
-    print(f"❌ Pyrebase initialization error: {str(e)}")
+class AppUser(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False, index=True)
+    password_hash = db.Column(db.String(256), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-# User model for Flask-Login
-class User(UserMixin):
-    def __init__(self, uid, email, token):
-        self.id = uid
-        self.email = email
-        self.token = token
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
 
-@login_manager.user_loader
-def load_user(uid):
-    if 'user' in session:
-        user_data = session['user']
-        return User(user_data['uid'], user_data['email'], user_data['token'])
-    return None
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
 
-# Database configuration
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///plants.db'
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-db = SQLAlchemy(app)
 
-# Plant model
 class Plant(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     image_filename = db.Column(db.String(255), nullable=False)
     name = db.Column(db.String(100), nullable=False)
-    soil_type = db.Column(db.String(100))
-    sunlight_hours = db.Column(db.String(50))
-    water_frequency = db.Column(db.String(100))
-    fertilizer_type = db.Column(db.String(100))
+    soil_type = db.Column(db.String(200))
+    sunlight_hours = db.Column(db.String(100))
+    water_frequency = db.Column(db.String(200))
+    fertilizer_type = db.Column(db.String(200))
     temperature = db.Column(db.String(50))
     humidity = db.Column(db.String(50))
-    growth_milestone = db.Column(db.String(100))
-    user_uid = db.Column(db.String(100), nullable=False)
+    growth_milestone = db.Column(db.String(200))
+    care_tips = db.Column(db.Text)
+    detection_method = db.Column(db.String(50))
+    user_id = db.Column(db.Integer, db.ForeignKey('app_user.id'), nullable=False)
     image_url = db.Column(db.String(500), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-# Initialize Firebase Admin
-bucket = None
-firebase_initialized = False
+    user = db.relationship('AppUser', backref=db.backref('plants', lazy=True))
 
-try:
-    # Option 1: Use JSON file path (recommended)
-    cred_path = os.path.join(os.path.dirname(__file__), 'firebase-key.json')
-    if os.path.exists(cred_path):
-        cred = credentials.Certificate(cred_path)
-    else:
-        # Option 2: Use dictionary (make sure private key is properly formatted)
-        cred = credentials.Certificate({
-            "type": "service_account",
-            "project_id": os.getenv('FIREBASE_PROJECT_ID'),
-            "private_key": os.getenv('FIREBASE_PRIVATE_KEY', '').replace('\\n', '\n'),
-            "client_email": os.getenv('FIREBASE_CLIENT_EMAIL'),
-            "token_uri": "https://oauth2.googleapis.com/token"
-        })
-    
-    firebase_admin.initialize_app(cred, {
-        'storageBucket': os.getenv('FIREBASE_STORAGE_BUCKET')
-    })
-    bucket = storage.bucket()
-    firebase_initialized = True
-    print("✅ Firebase initialized successfully")
-except Exception as e:
-    print(f"❌ Firebase initialization error: {str(e)}")
-    # Fallback to dummy storage
-    class DummyBucket:
-        def __init__(self):
-            self.public_url = "/static/default-plant.jpg"
-        def blob(self, *args, **kwargs):
-            return self
-        def upload_from_file(self, file, content_type=None):
-            try:
-                os.makedirs('local_uploads', exist_ok=True)
-                filename = secure_filename(file.filename)
-                save_path = os.path.join('local_uploads', filename)
-                file.save(save_path)
-                self.public_url = f"/local_uploads/{filename}"
-                return True
-            except Exception as e:
-                print(f"❌ Local save failed: {str(e)}")
-                raise RuntimeError("Both Firebase and local storage failed")
-        def make_public(self):
-            pass
-    bucket = DummyBucket()
 
-# Initialize database
-with app.app_context():
-    try:
-        # Check if table exists and columns
-        inspector = db.inspect(db.engine)
-        if 'plant' in inspector.get_table_names():
-            columns = [col['name'] for col in inspector.get_columns('plant')]
-            
-            # Add user_uid column if it doesn't exist
-            if 'user_uid' not in columns:
-                with db.engine.begin() as connection:
-                    connection.execute(db.text(
-                        'ALTER TABLE plant ADD COLUMN user_uid VARCHAR(100) NOT NULL DEFAULT "temp_user"'
-                    ))
-                print("✅ Added missing user_uid column")
-                
-            # Add created_at column if it doesn't exist
-            if 'created_at' not in columns:
-                with db.engine.begin() as connection:
-                    connection.execute(db.text(
-                        'ALTER TABLE plant ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP'
-                    ))
-                print("✅ Added missing created_at column")
-                
-        db.create_all()
-    except Exception as e:
-        print(f"❌ Database error: {str(e)}")
-        db.drop_all()
-        db.create_all()
-        print("✅ Recreated database tables")
+class ContactMessage(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    email = db.Column(db.String(120), nullable=False)
+    subject = db.Column(db.String(200))
+    message = db.Column(db.Text, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-# Plant database
-PLANT_DATABASE = {
-    'tomato': {
-        'name': 'Tomato',
-        'soil_type': 'Loamy Soil',
-        'sunlight_hours': '6-8 hours',
-        'water_frequency': 'Twice weekly',
-        'fertilizer_type': 'Organic Compost',
-        'temperature': '20-30°C',
-        'humidity': '50-70%',
-        'growth_milestone': 'Harvest in 60-80 days'
-    },
-    'chilli': {
-        'name': 'Chilli',
-        'soil_type': 'Well-drained Sandy Loam',
-        'sunlight_hours': '6-10 hours',
-        'water_frequency': 'When topsoil dry',
-        'fertilizer_type': '5-10-10 NPK',
-        'temperature': '20-30°C',
-        'humidity': '40-60%',
-        'growth_milestone': 'Fruits in 60-90 days'
-    },
-    'bellpepper': {
-        'name': 'Bell Pepper',
-        'soil_type': 'Well-drained Loam',
-        'sunlight_hours': '6-8 hours', 
-        'water_frequency': 'When topsoil dry',
-        'fertilizer_type': '5-10-10 NPK',
-        'temperature': '21-29°C',
-        'humidity': '50-70%',
-        'growth_milestone': 'Harvest in 60-75 days'
-    },
-    'strawberry': {
-        'name': 'Strawberry',
-        'soil_type': 'Acidic Soil (pH 5.5-6.5)',
-        'sunlight_hours': '6-10 hours',
-        'water_frequency': 'Daily light watering',
-        'fertilizer_type': '10-10-10 Balanced',
-        'temperature': '15-25°C',
-        'humidity': '60-80%',
-        'growth_milestone': 'Fruits in 60-90 days'
-    }
-}
 
-DEFAULT_PLANT_INFO = {
-    'name': 'Unknown Plant',
-    'soil_type': 'N/A',
-    'sunlight_hours': 'N/A',
-    'water_frequency': 'N/A',
-    'fertilizer_type': 'N/A',
-    'temperature': 'N/A',
-    'humidity': 'N/A',
-    'growth_milestone': 'N/A'
-}
+@login_manager.user_loader
+def load_user(user_id):
+    return db.session.get(AppUser, int(user_id))
 
-def identify_plant(filename):
-    """Flexible plant identification from filename"""
-    base_name = secure_filename(filename).lower()
-    
-    # Map keywords to plant types
-    plant_keywords = {
-        'tomato': ['tomato', 'tomat'],
-        'chilli': ['chilli', 'chili', 'chile'],
-        'bellpepper': ['bellpepper', 'bell pepper', 'capsicum'],
-        'strawberry': ['strawberry', 'strawberr']
-    }
-    
-    # Check for each plant type
-    for plant_id, keywords in plant_keywords.items():
-        if any(keyword in base_name for keyword in keywords):
-            return PLANT_DATABASE[plant_id]
-    
-    return DEFAULT_PLANT_INFO
+
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
+
 
 def allowed_file(filename):
-    return '.' in filename and \
-           filename.rsplit('.', 1)[1].lower() in {'png', 'jpg', 'jpeg', 'gif'}
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
-def firebase_upload(file, user_id):
-    """Secure upload to Firebase Storage"""
-    try:
-        filename = secure_filename(file.filename)
-        blob_path = f"users/{user_id}/{filename}"
-        blob = bucket.blob(blob_path)
-        blob.upload_from_file(file, content_type=file.content_type)
-        blob.make_public()
-        return blob.public_url
-    except Exception as e:
-        raise RuntimeError(f"Upload failed: {str(e)}")
+
+def save_upload(file, user_id):
+    """Save uploaded image locally and return public URL path."""
+    os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+    ext = secure_filename(file.filename).rsplit('.', 1)[-1].lower()
+    unique_name = f"{user_id}_{uuid.uuid4().hex[:12]}.{ext}"
+    save_path = os.path.join(app.config['UPLOAD_FOLDER'], unique_name)
+    file.save(save_path)
+    return unique_name, url_for('serve_upload', filename=unique_name)
+
+
+def plant_info_to_record(plant_info, detection_method):
+    tips = plant_info.get('care_tips', [])
+    return {
+        'name': plant_info['name'],
+        'soil_type': plant_info['soil_type'],
+        'sunlight_hours': plant_info['sunlight_hours'],
+        'water_frequency': plant_info['water_frequency'],
+        'fertilizer_type': plant_info['fertilizer_type'],
+        'temperature': plant_info['temperature'],
+        'humidity': plant_info['humidity'],
+        'growth_milestone': plant_info['growth_milestone'],
+        'care_tips': '\n'.join(tips) if isinstance(tips, list) else (tips or ''),
+        'detection_method': detection_method,
+    }
+
 
 @app.context_processor
-def inject_user():
-    return {'current_user': current_user}
+def inject_globals():
+    return {
+        'current_user': current_user,
+        'plant_choices': get_plant_choices(),
+    }
+
+
+with app.app_context():
+    db.create_all()
+
 
 @app.route('/')
 def home():
     return render_template('index.html')
 
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
+    if current_user.is_authenticated:
+        return redirect(url_for('upload'))
+
     if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
-        try:
-            user = auth_fb.sign_in_with_email_and_password(email, password)
-            user_data = {
-                'uid': user['localId'],
-                'email': email,
-                'token': user['idToken']
-            }
-            session['user'] = user_data
-            login_user(User(user_data['uid'], email, user_data['token']))
-            flash('Login successful!', 'success')
-            return redirect(url_for('upload'))
-        except Exception as e:
-            flash(f'Login error: {str(e)}', 'error')
-    return render_template('login.html', firebase_config=firebase_config)
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
+        user = AppUser.query.filter_by(email=email).first()
+
+        if user and user.check_password(password):
+            login_user(user)
+            flash('Welcome back! You are now logged in.', 'success')
+            next_page = request.args.get('next')
+            return redirect(next_page or url_for('upload'))
+
+        flash('Invalid email or password. Please try again.', 'error')
+
+    return render_template('login.html')
+
 
 @app.route('/signup', methods=['GET', 'POST'])
 def signup():
+    if current_user.is_authenticated:
+        return redirect(url_for('upload'))
+
     if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
-        try:
-            user = auth_fb.create_user_with_email_and_password(email, password)
-            flash('Account created successfully! Please login.', 'success')
-            return redirect(url_for('login'))
-        except Exception as e:
-            flash(f'Signup error: {str(e)}', 'error')
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
+
+        if len(password) < 6:
+            flash('Password must be at least 6 characters long.', 'error')
+            return render_template('signup.html')
+
+        if AppUser.query.filter_by(email=email).first():
+            flash('An account with this email already exists.', 'error')
+            return render_template('signup.html')
+
+        user = AppUser(email=email)
+        user.set_password(password)
+        db.session.add(user)
+        db.session.commit()
+
+        flash('Account created successfully! Please log in.', 'success')
+        return redirect(url_for('login'))
+
     return render_template('signup.html')
 
-@app.route('/google-login')
-def google_login():
-    token = request.args.get('token')
-    try:
-        user = auth.verify_id_token(token)
-        user_data = {
-            'uid': user['uid'],
-            'email': user['email'],
-            'token': token
-        }
-        session['user'] = user_data
-        login_user(User(user_data['uid'], user_data['email'], token))
-        flash('Login successful!', 'success')
-        return redirect(url_for('upload'))
-    except Exception as e:
-        flash(f'Google login error: {str(e)}', 'error')
-        return redirect(url_for('login'))
 
 @app.route('/upload', methods=['GET', 'POST'])
 @login_required
 def upload():
     if request.method == 'POST':
         if 'photo' not in request.files:
-            flash('No file selected', 'error')
+            flash('No file selected.', 'error')
             return redirect(request.url)
-            
+
         file = request.files['photo']
         if file.filename == '':
-            flash('No selected file', 'error')
+            flash('No file selected.', 'error')
             return redirect(request.url)
-            
-        if file and allowed_file(file.filename):
-            try:
-                user_uid = session['user']['uid']
-                file_url = firebase_upload(file, user_uid)
-                plant_info = identify_plant(file.filename)
-                
-                new_plant = Plant(
-                    image_filename=secure_filename(file.filename),
-                    image_url=file_url,
-                    user_uid=user_uid,
-                    **plant_info
-                )
-                
-                db.session.add(new_plant)
-                db.session.commit()
-                
-                return redirect(url_for('result', plant_id=new_plant.id))
-            except Exception as e:
-                flash(f'Error: {str(e)}', 'error')
-        else:
-            flash('Invalid file type', 'error')
-    
-    user_email = session['user']['email'] if 'user' in session else 'Guest'
-    return render_template('upload.html', user_email=user_email)
+
+        if not allowed_file(file.filename):
+            flash('Invalid file type. Please upload JPG, PNG, GIF, or WEBP.', 'error')
+            return redirect(request.url)
+
+        try:
+            selected_type = request.form.get('plant_type') or None
+            if selected_type == 'auto':
+                selected_type = None
+
+            plant_info, detection_method = identify_plant(file, file.filename, selected_type)
+            stored_name, file_url = save_upload(file, current_user.id)
+
+            record_data = plant_info_to_record(plant_info, detection_method)
+            new_plant = Plant(
+                image_filename=stored_name,
+                image_url=file_url,
+                user_id=current_user.id,
+                **record_data,
+            )
+            db.session.add(new_plant)
+            db.session.commit()
+
+            flash(f'Analysis complete! Detected: {new_plant.name}', 'success')
+            return redirect(url_for('result', plant_id=new_plant.id))
+        except Exception as exc:
+            db.session.rollback()
+            flash(f'Upload failed: {exc}', 'error')
+
+    return render_template('upload.html', user_email=current_user.email)
+
 
 @app.route('/result/<int:plant_id>')
 @login_required
 def result(plant_id):
     plant = Plant.query.get_or_404(plant_id)
-    if plant.user_uid != current_user.id:
-        flash('You are not authorized to view this plant', 'error')
+    if plant.user_id != current_user.id:
+        flash('You are not authorized to view this plant.', 'error')
         return redirect(url_for('home'))
-    
-    return render_template('result.html', 
-                         image=plant.image_filename,
-                         plant_info={
-                             'name': plant.name,
-                             'soil_type': plant.soil_type,
-                             'sunlight_hours': plant.sunlight_hours,
-                             'water_frequency': plant.water_frequency,
-                             'fertilizer_type': plant.fertilizer_type,
-                             'temperature': plant.temperature,
-                             'humidity': plant.humidity,
-                             'growth_milestone': plant.growth_milestone
-                         },
-                         image_url=plant.image_url)
+
+    care_tips = [tip.strip() for tip in (plant.care_tips or '').split('\n') if tip.strip()]
+    plant_info = {
+        'name': plant.name,
+        'soil_type': plant.soil_type,
+        'sunlight_hours': plant.sunlight_hours,
+        'water_frequency': plant.water_frequency,
+        'fertilizer_type': plant.fertilizer_type,
+        'temperature': plant.temperature,
+        'humidity': plant.humidity,
+        'growth_milestone': plant.growth_milestone,
+        'care_tips': care_tips,
+        'detection_method': plant.detection_method,
+    }
+
+    return render_template(
+        'result.html',
+        plant=plant,
+        plant_info=plant_info,
+        image_url=plant.image_url,
+    )
+
 
 @app.route('/local_uploads/<filename>')
-def serve_local_upload(filename):
-    return send_from_directory('local_uploads', filename)
+def serve_upload(filename):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
 
 @app.route('/logout')
 @login_required
 def logout():
     logout_user()
-    session.pop('user', None)
-    flash('Logged out successfully', 'success')
+    flash('You have been logged out.', 'success')
     return redirect(url_for('home'))
+
 
 @app.route('/about')
 def about():
     return render_template('about.html')
 
+
 @app.route('/services')
 def services():
     return render_template('services.html')
 
-@app.route('/contact')
+
+@app.route('/contact', methods=['GET', 'POST'])
 def contact():
+    if request.method == 'POST':
+        name = request.form.get('name', '').strip()
+        email = request.form.get('email', '').strip()
+        subject = request.form.get('subject', '').strip()
+        message = request.form.get('message', '').strip()
+
+        if not name or not email or not message:
+            flash('Please fill in all required fields.', 'error')
+            return render_template('contact.html')
+
+        contact_msg = ContactMessage(name=name, email=email, subject=subject, message=message)
+        db.session.add(contact_msg)
+        db.session.commit()
+        flash('Thank you! Your message has been received. We will get back to you soon.', 'success')
+        return redirect(url_for('contact'))
+
     return render_template('contact.html')
+
 
 @app.route('/history')
 @login_required
 def history():
-    if not current_user.is_authenticated:
-        flash('Please login to view your history', 'error')
-        return redirect(url_for('login'))
-        
-    # Get all plants uploaded by the current user
-    user_plants = Plant.query.filter_by(user_uid=current_user.id).order_by(Plant.id.desc()).all()
+    user_plants = (
+        Plant.query.filter_by(user_id=current_user.id)
+        .order_by(Plant.created_at.desc())
+        .all()
+    )
     return render_template('history.html', plants=user_plants)
 
+
 if __name__ == '__main__':
-    os.makedirs('local_uploads', exist_ok=True)
-    app.run(ssl_context='adhoc', debug=True)
+    os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+    app.run(debug=True, host='0.0.0.0', port=5000)
